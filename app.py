@@ -30,18 +30,11 @@ def _cadena_autolisp(valor):
     return '"' + valor + '"'
 
 
-def nombre_capa(valor):
-    # AutoCAD no admite estos caracteres en nombres de capa
-    for c in '<>/\\":;?*|=,\'`':
-        valor = valor.replace(c, "_")
-    return valor
-
-
-# Funcion AutoLISP tomada literalmente del codigo de mejora proporcionado.
-# Guarda el codigo original en XData "PREDIO" y asigna la capa indicada.
+# Funcion AutoLISP para guardar el codigo de origen en XData "PREDIO".
+# No cambia la capa ni agrega elementos graficos: solo modifica los datos
+# extendidos de la ultima entidad creada (la polilinea del predio).
 FUNCION_MARCAR = (
-    '(defun marcar (cod capa / d) (regapp "PREDIO") (setq d (entget (entlast))) '
-    '(setq d (subst (cons 8 capa) (assoc 8 d) d)) '
+    '(defun marcar (cod / d) (regapp "PREDIO") (setq d (entget (entlast))) '
     '(entmod (append d (list (list -3 (list "PREDIO" (cons 1000 cod)))))) (princ))'
 )
 
@@ -212,8 +205,8 @@ def procesar_excels_a_lisp(lista_archivos_excel):
     lineas_lisp = [
         ";; ==================================================",
         ";; SCRIPT AUTOLISP GENERADO AUTOMÁTICAMENTE",
-        ";; Identificador XData: PREDIO (codigo exacto del Excel)",
-        ";; Capa individual: nombre del Excel (color ACI 3)",
+        ";; Identificador interno XData: PREDIO (codigo exacto del Excel)",
+        ";; Todos los poligonos permanecen en PREDIOS_AUTOMATICOS (color ACI 3)",
         ";; Etiquetas ubicadas mediante Pole of Inaccessibility",
         ";; ==================================================",
         FUNCION_MARCAR,
@@ -232,11 +225,6 @@ def procesar_excels_a_lisp(lista_archivos_excel):
             nombre_predio = nombre_archivo.rsplit('.', 1)[0]
             if len(nombre_predio) > 255:
                 raise ValueError("el codigo supera el limite de 255 caracteres de XData")
-
-            # Se conserva la sanitizacion de nombres de capa del codigo de mejora.
-            capa_predio = nombre_capa(nombre_predio)
-            if not capa_predio:
-                raise ValueError("el nombre del archivo no produce un nombre de capa valido")
 
             # Volver al inicio permite leer el archivo aunque el flujo ya se haya usado.
             if hasattr(archivo, "seek"):
@@ -264,22 +252,15 @@ def procesar_excels_a_lisp(lista_archivos_excel):
             # Punto interior para la etiqueta; no altera los vertices originales.
             centro_x, centro_y = punto_etiqueta(estes, nortes)
 
-            # Crea/activa una capa individual para este predio y mantiene el
-            # mismo color ACI 3 que tenia la capa unica del proyecto original.
-            # Se crea antes de dibujar para que la entidad ya pertenezca a ella.
-            lineas_lisp.append(
-                f'  (command "_.-LAYER" "_M" {_cadena_autolisp(capa_predio)} "_C" "3" "" "")'
-            )
-
             lineas_lisp.append('  (command "_PLINE"')
             for e, n in zip(estes, nortes):
                 lineas_lisp.append(f'    (list {e:.4f} {n:.4f})')
             lineas_lisp.append('    "_C")')
 
-            # Llamada a la funcion marcar del codigo de mejora, sin modificarla.
-            # Guarda XData PREDIO con el codigo exacto y asigna la capa individual.
+            # Guarda el codigo original del Excel en XData de ESTA polilinea.
+            # La identidad es interna y no depende de la etiqueta ni de la capa.
             lineas_lisp.append(
-                f'  (marcar {_cadena_autolisp(nombre_predio)} {_cadena_autolisp(capa_predio)})'
+                f'  (marcar {_cadena_autolisp(nombre_predio)})'
             )
 
             # El TEXT queda en la misma capa y conserva altura 2.5, justificacion
