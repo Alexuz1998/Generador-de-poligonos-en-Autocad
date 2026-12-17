@@ -30,6 +30,22 @@ def _cadena_autolisp(valor):
     return '"' + valor + '"'
 
 
+def nombre_capa(valor):
+    # AutoCAD no admite estos caracteres en nombres de capa
+    for c in '<>/\\":;?*|=,\'`':
+        valor = valor.replace(c, "_")
+    return valor
+
+
+# Funcion AutoLISP tomada literalmente del codigo de mejora proporcionado.
+# Guarda el codigo original en XData "PREDIO" y asigna la capa indicada.
+FUNCION_MARCAR = (
+    '(defun marcar (cod capa / d) (regapp "PREDIO") (setq d (entget (entlast))) '
+    '(setq d (subst (cons 8 capa) (assoc 8 d) d)) '
+    '(entmod (append d (list (list -3 (list "PREDIO" (cons 1000 cod)))))) (princ))'
+)
+
+
 def _poligonos_de_geometria(geometria):
     """Extrae recursivamente las partes Polygon de una geometria Shapely."""
     if geometria is None or geometria.is_empty:
@@ -190,26 +206,17 @@ def punto_etiqueta(estes, nortes):
 
 
 def procesar_excels_a_lisp(lista_archivos_excel):
-    # La identidad se almacena como XData PREDIO en la polilinea; no agrega
-    # textos graficos ni cambia la apariencia del dibujo.
+    # El identificador original del Excel queda guardado en XData "PREDIO".
+    # Ademas, cada predio se asigna a una capa con el nombre de su Excel,
+    # de modo que ArcGIS pueda mostrarlo en el campo Layer.
     lineas_lisp = [
         ";; ==================================================",
         ";; SCRIPT AUTOLISP GENERADO AUTOMÁTICAMENTE",
-        ";; Identificador interno por poligono: XData PREDIO",
+        ";; Identificador XData: PREDIO (codigo exacto del Excel)",
+        ";; Capa individual: nombre del Excel (color ACI 3)",
         ";; Etiquetas ubicadas mediante Pole of Inaccessibility",
         ";; ==================================================",
-        "(defun _MARCAR_PREDIO (codigo / entidad datos)",
-        '  (regapp "PREDIO")',
-        "  (setq entidad (entlast))",
-        "  (if (and entidad (setq datos (entget entidad)))",
-        "    (progn",
-        '      (setq datos (append datos (list (list -3 (list "PREDIO" (cons 1000 codigo))))))',
-        "      (entmod datos)",
-        "      (entupd entidad)",
-        "    )",
-        "  )",
-        "  (princ)",
-        ")",
+        FUNCION_MARCAR,
         "(defun c:DIBUJAR_PREDIOS ()",
         '  (setvar "CMDECHO" 0)',
         '  (regapp "PREDIO")',
@@ -221,17 +228,22 @@ def procesar_excels_a_lisp(lista_archivos_excel):
     for archivo in lista_archivos_excel:
         try:
             nombre_archivo = archivo.name
-            # Se conserva el codigo visible original: nombre del Excel sin extension.
+            # Codigo original: nombre del archivo Excel sin extension.
             nombre_predio = nombre_archivo.rsplit('.', 1)[0]
             if len(nombre_predio) > 255:
                 raise ValueError("el codigo supera el limite de 255 caracteres de XData")
+
+            # Se conserva la sanitizacion de nombres de capa del codigo de mejora.
+            capa_predio = nombre_capa(nombre_predio)
+            if not capa_predio:
+                raise ValueError("el nombre del archivo no produce un nombre de capa valido")
 
             # Volver al inicio permite leer el archivo aunque el flujo ya se haya usado.
             if hasattr(archivo, "seek"):
                 archivo.seek(0)
             df = pd.read_excel(archivo)
 
-            # Extrae columnas D (Este) y E (Norte), como en el original.
+            # Extrae columnas D (Este) y E (Norte), como en el proyecto original.
             col_este = df.iloc[:, 3]
             col_norte = df.iloc[:, 4]
 
@@ -249,20 +261,29 @@ def procesar_excels_a_lisp(lista_archivos_excel):
             estes = df_valido['E'].astype(float).tolist()
             nortes = df_valido['N'].astype(float).tolist()
 
-            # Se calcula el punto interior, pero no se alteran los vertices originales.
+            # Punto interior para la etiqueta; no altera los vertices originales.
             centro_x, centro_y = punto_etiqueta(estes, nortes)
+
+            # Crea/activa una capa individual para este predio y mantiene el
+            # mismo color ACI 3 que tenia la capa unica del proyecto original.
+            # Se crea antes de dibujar para que la entidad ya pertenezca a ella.
+            lineas_lisp.append(
+                f'  (command "_.-LAYER" "_M" {_cadena_autolisp(capa_predio)} "_C" "3" "" "")'
+            )
 
             lineas_lisp.append('  (command "_PLINE"')
             for e, n in zip(estes, nortes):
                 lineas_lisp.append(f'    (list {e:.4f} {n:.4f})')
             lineas_lisp.append('    "_C")')
 
-            # Guarda el codigo exacto del Excel en XData de la polilinea recien creada.
+            # Llamada a la funcion marcar del codigo de mejora, sin modificarla.
+            # Guarda XData PREDIO con el codigo exacto y asigna la capa individual.
             lineas_lisp.append(
-                f'  (_MARCAR_PREDIO {_cadena_autolisp(nombre_predio)})'
+                f'  (marcar {_cadena_autolisp(nombre_predio)} {_cadena_autolisp(capa_predio)})'
             )
 
-            # Se mantienen justificacion MC, altura 2.5 y rotacion 0 originales.
+            # El TEXT queda en la misma capa y conserva altura 2.5, justificacion
+            # Middle Center y rotacion 0 del proyecto original.
             lineas_lisp.append(
                 f'  (command "_TEXT" "_J" "MC" '
                 f'(list {centro_x:.4f} {centro_y:.4f}) 2.5 0 '
@@ -272,10 +293,12 @@ def procesar_excels_a_lisp(lista_archivos_excel):
             total_procesados += 1
 
         except Exception:
-            # Se conserva el comportamiento original: omitir el Excel con error
+            # Conserva el comportamiento original: omitir el Excel con error
             # y continuar procesando los demas archivos.
             continue
 
+    # Deja activa la capa original al terminar la rutina.
+    lineas_lisp.append('  (setvar "CLAYER" "PREDIOS_AUTOMATICOS")')
     lineas_lisp.append('  (setvar "CMDECHO" 1)')
     lineas_lisp.append(
         '  (princ "\\n¡Proceso completado! Polígonos generados con éxito.")'
