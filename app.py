@@ -2,8 +2,17 @@ import streamlit as st
 import pandas as pd
 import base64
 import heapq
+import io
+import zipfile
 from math import sqrt
-from pathlib import Path
+
+# PyShp genera un SHP/SHX/DBF directamente desde los mismos Excel.
+# Esto permite que ArcGIS reciba el codigo como atributo real (campo CODIGO),
+# sin depender de que la conversion DWG->SHP conserve XData.
+try:
+    import shapefile
+except ImportError:
+    shapefile = None
 
 # Shapely permite calcular Pole of Inaccessibility con alta precision.
 # Si no esta instalado, se utiliza una implementacion geometrica de respaldo.
@@ -31,12 +40,113 @@ def _cadena_autolisp(valor):
 
 
 # Funcion AutoLISP para guardar el codigo de origen en XData "PREDIO".
-# No cambia la capa ni agrega elementos graficos: solo modifica los datos
-# extendidos de la ultima entidad creada (la polilinea del predio).
+# No cambia la capa ni agrega elementos graficos: modifica solo la polilinea
+# que acaba de dibujarse. Comprueba que la ultima entidad sea una polilinea.
 FUNCION_MARCAR = (
-    '(defun marcar (cod / d) (regapp "PREDIO") (setq d (entget (entlast))) '
-    '(entmod (append d (list (list -3 (list "PREDIO" (cons 1000 cod)))))) (princ))'
+    '(defun marcar (cod / ent d resultado tipo) '
+    '(regapp "PREDIO") '
+    '(setq ent (entlast)) '
+    '(if ent '
+    '  (progn '
+    '    (setq d (entget ent)) '
+    '    (setq tipo (cdr (assoc 0 d))) '
+    '    (if (member tipo \'("LWPOLYLINE" "POLYLINE")) '
+    '      (progn '
+    '        (setq resultado (entmod (append d (list (list -3 (list "PREDIO" (cons 1000 cod))))))) '
+    '        (if resultado '
+    '          (progn (entupd ent) (if (assoc -3 (entget ent \'("PREDIO"))) T nil)) '
+    '          nil '
+    '        ) '
+    '      ) '
+    '      nil '
+    '    ) '
+    '  ) '
+    '  nil '
+    ') '
+    ')'
 )
+
+# WGS 84 / UTM zone 18S (EPSG:32718), sistema usado en el flujo de trabajo.
+# Si un conjunto de coordenadas corresponde a otro sistema, debe cambiarse aqui.
+GIS_PRJ_WKT = (
+    'PROJCS["WGS_1984_UTM_Zone_18S",'
+    'GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",'
+    'SPHEROID["WGS_1984",6378137.0,298.257223563]],'
+    'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],'
+    'PROJECTION["Transverse_Mercator"],'
+    'PARAMETER["False_Easting",500000.0],'
+    'PARAMETER["False_Northing",10000000.0],'
+    'PARAMETER["Central_Meridian",-75.0],'
+    'PARAMETER["Scale_Factor",0.9996],'
+    'PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]'
+)
+
+
+def _anillo_shapefile(vertices):
+    """Cierra y orienta el anillo exterior en sentido horario para SHP."""
+    anillo = [(float(x), float(y)) for x, y in vertices]
+    if anillo[0] != anillo[-1]:
+        anillo.append(anillo[0])
+
+    # En Shapefile, los anillos exteriores se almacenan en sentido horario.
+    area_doble = sum(
+        anillo[i][0] * anillo[i + 1][1] - anillo[i + 1][0] * anillo[i][1]
+        for i in range(len(anillo) - 1)
+    )
+    if area_doble > 0:
+        anillo = list(reversed(anillo))
+    return anillo
+
+
+def crear_componentes_shapefile(registros):
+    """Crea los archivos de un SHP cuya unica columna personalizada es CODIGO."""
+    if shapefile is None:
+        raise RuntimeError("Falta pyshp. Instala la dependencia con: pip install pyshp")
+    if not registros:
+        raise ValueError("No hay poligonos validos para crear el SHP.")
+
+    shp_mem = io.BytesIO()
+    shx_mem = io.BytesIO()
+    dbf_mem = io.BytesIO()
+    writer = shapefile.Writer(
+        shp=shp_mem,
+        shx=shx_mem,
+        dbf=dbf_mem,
+        shapeType=shapefile.POLYGON,
+        encoding="utf-8"
+    )
+    writer.autoBalance = 1
+
+    # Un solo campo de atributo solicitado por el usuario.
+    # FID y Shape son campos propios que ArcGIS muestra para las entidades.
+    writer.field("CODIGO", "C", size=254)
+
+    for registro in registros:
+        anillo = _anillo_shapefile(registro["vertices"])
+        writer.poly([anillo])
+        writer.record(registro["codigo"])
+    writer.close()
+
+    # El LSP y el shapefile viajan juntos en una sola descarga ZIP.
+    # El SHP se construye con las mismas coordenadas redondeadas que el LSP.
+    return {
+        "PREDIOS_CON_CODIGO.shp": shp_mem.getvalue(),
+        "PREDIOS_CON_CODIGO.shx": shx_mem.getvalue(),
+        "PREDIOS_CON_CODIGO.dbf": dbf_mem.getvalue(),
+        "PREDIOS_CON_CODIGO.prj": GIS_PRJ_WKT.encode("utf-8"),
+        "PREDIOS_CON_CODIGO.cpg": b"UTF-8"
+    }
+
+
+def crear_descarga_unica(codigo_lisp, registros):
+    """Empaqueta el LSP de AutoCAD y el SHP de ArcGIS en una sola descarga."""
+    componentes = crear_componentes_shapefile(registros)
+    paquete = io.BytesIO()
+    with zipfile.ZipFile(paquete, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("DIBUJAR_PREDIOS.lsp", codigo_lisp.encode("utf-8"))
+        for nombre, contenido in componentes.items():
+            zf.writestr(nombre, contenido)
+    return paquete.getvalue()
 
 
 def _poligonos_de_geometria(geometria):
@@ -199,14 +309,12 @@ def punto_etiqueta(estes, nortes):
 
 
 def procesar_excels_a_lisp(lista_archivos_excel):
-    # El identificador original del Excel queda guardado en XData "PREDIO".
-    # Ademas, cada predio se asigna a una capa con el nombre de su Excel,
-    # de modo que ArcGIS pueda mostrarlo en el campo Layer.
+    """Genera una sola descarga con el LSP y el SHP que contiene solo CODIGO."""
     lineas_lisp = [
         ";; ==================================================",
         ";; SCRIPT AUTOLISP GENERADO AUTOMÁTICAMENTE",
-        ";; Identificador interno XData: PREDIO (codigo exacto del Excel)",
-        ";; Todos los poligonos permanecen en PREDIOS_AUTOMATICOS (color ACI 3)",
+        ";; XData interno por poligono: RegApp PREDIO / codigo Excel",
+        ";; Una sola capa CAD: PREDIOS_AUTOMATICOS (color ACI 3)",
         ";; Etiquetas ubicadas mediante Pole of Inaccessibility",
         ";; ==================================================",
         FUNCION_MARCAR,
@@ -216,78 +324,92 @@ def procesar_excels_a_lisp(lista_archivos_excel):
         '  (command "_LAYER" "_M" "PREDIOS_AUTOMATICOS" "_C" "3" "" "")'
     ]
 
-    total_procesados = 0
+    registros_gis = []
+    errores = []
 
     for archivo in lista_archivos_excel:
+        nombre_archivo = getattr(archivo, "name", "archivo_sin_nombre.xlsx")
+        nombre_predio = nombre_archivo.rsplit(".", 1)[0]
         try:
-            nombre_archivo = archivo.name
-            # Codigo original: nombre del archivo Excel sin extension.
-            nombre_predio = nombre_archivo.rsplit('.', 1)[0]
-            if len(nombre_predio) > 255:
-                raise ValueError("el codigo supera el limite de 255 caracteres de XData")
+            if len(nombre_predio.encode("utf-8")) > 254:
+                raise ValueError("el nombre del Excel supera el limite admitido para CODIGO/XData")
+            if len(nombre_archivo.encode("utf-8")) > 254:
+                raise ValueError("el nombre completo del archivo supera 254 bytes")
 
-            # Volver al inicio permite leer el archivo aunque el flujo ya se haya usado.
             if hasattr(archivo, "seek"):
                 archivo.seek(0)
             df = pd.read_excel(archivo)
+            if df.shape[1] < 5:
+                raise ValueError("el Excel debe contener al menos cinco columnas; se usan D y E")
 
-            # Extrae columnas D (Este) y E (Norte), como en el proyecto original.
-            col_este = df.iloc[:, 3]
-            col_norte = df.iloc[:, 4]
-
-            estes_limpios = pd.to_numeric(col_este, errors='coerce')
-            nortes_limpios = pd.to_numeric(col_norte, errors='coerce')
-
-            df_valido = pd.DataFrame({
-                'E': estes_limpios,
-                'N': nortes_limpios
-            }).dropna()
-
+            # Mantiene la lectura original: columna D = Este y columna E = Norte.
+            col_este = pd.to_numeric(df.iloc[:, 3], errors="coerce")
+            col_norte = pd.to_numeric(df.iloc[:, 4], errors="coerce")
+            df_valido = pd.DataFrame({"E": col_este, "N": col_norte}).dropna()
             if len(df_valido) < 3:
-                continue
+                raise ValueError("tiene menos de 3 coordenadas validas en D y E")
 
-            estes = df_valido['E'].astype(float).tolist()
-            nortes = df_valido['N'].astype(float).tolist()
+            # Se redondea aqui para que CAD y el SHP utilicen exactamente
+            # las mismas coordenadas que se escriben en el comando PLINE.
+            vertices = [
+                (round(float(e), 4), round(float(n), 4))
+                for e, n in zip(df_valido["E"].tolist(), df_valido["N"].tolist())
+            ]
+            vertices_unicos = list(dict.fromkeys(vertices))
+            if len(vertices_unicos) < 3:
+                raise ValueError("despues del redondeo quedan menos de 3 vertices distintos")
 
-            # Punto interior para la etiqueta; no altera los vertices originales.
+            estes = [p[0] for p in vertices]
+            nortes = [p[1] for p in vertices]
             centro_x, centro_y = punto_etiqueta(estes, nortes)
 
             lineas_lisp.append('  (command "_PLINE"')
-            for e, n in zip(estes, nortes):
-                lineas_lisp.append(f'    (list {e:.4f} {n:.4f})')
+            for este, norte in vertices:
+                lineas_lisp.append(f"    (list {este:.4f} {norte:.4f})")
             lineas_lisp.append('    "_C")')
 
-            # Guarda el codigo original del Excel en XData de ESTA polilinea.
-            # La identidad es interna y no depende de la etiqueta ni de la capa.
+            # La identidad queda guardada en el XData del poligono recien creado.
+            # No crea una capa por predio ni agrega objetos graficos.
+            cadena_codigo = _cadena_autolisp(nombre_predio)
             lineas_lisp.append(
-                f'  (marcar {_cadena_autolisp(nombre_predio)})'
+                f'  (if (not (marcar {cadena_codigo})) '
+                f'(princ "\\nADVERTENCIA: no se pudo guardar XData para {nombre_predio}"))'
             )
 
-            # El TEXT queda en la misma capa y conserva altura 2.5, justificacion
-            # Middle Center y rotacion 0 del proyecto original.
+            # La etiqueta conserva altura, justificacion y rotacion originales.
             lineas_lisp.append(
                 f'  (command "_TEXT" "_J" "MC" '
                 f'(list {centro_x:.4f} {centro_y:.4f}) 2.5 0 '
-                f'{_cadena_autolisp(nombre_predio)})'
+                f'{cadena_codigo})'
             )
 
-            total_procesados += 1
+            registros_gis.append({
+                "id": len(registros_gis) + 1,
+                "codigo": nombre_predio,
+                "archivo": nombre_archivo,
+                "vertices": vertices
+            })
 
-        except Exception:
-            # Conserva el comportamiento original: omitir el Excel con error
-            # y continuar procesando los demas archivos.
-            continue
+        except Exception as ex:
+            errores.append(f"{nombre_archivo}: {type(ex).__name__}: {ex}")
 
-    # Deja activa la capa original al terminar la rutina.
     lineas_lisp.append('  (setvar "CLAYER" "PREDIOS_AUTOMATICOS")')
     lineas_lisp.append('  (setvar "CMDECHO" 1)')
     lineas_lisp.append(
-        '  (princ "\\n¡Proceso completado! Polígonos generados con éxito.")'
+        '  (princ \"\\nProceso completado. Poligonos generados con sus codigos internos.\")'
     )
     lineas_lisp.append("  (princ)")
     lineas_lisp.append(")")
 
-    return "\n".join(lineas_lisp), total_procesados
+    codigo_lisp = "\n".join(lineas_lisp)
+    descarga_unica = None
+    if registros_gis:
+        try:
+            descarga_unica = crear_descarga_unica(codigo_lisp, registros_gis)
+        except Exception as ex:
+            errores.append(f"No se pudo preparar la descarga unica CAD + ArcGIS: {type(ex).__name__}: {ex}")
+
+    return descarga_unica, len(registros_gis), errores
 
 
 # --- CONFIGURACIÓN DE LA PÁGINA ---
@@ -569,24 +691,42 @@ archivos_subidos = st.file_uploader(
 
 if archivos_subidos:
     if st.button("⚡ Generar Archivo LISP"):
-        with st.spinner("Procesando vértices en orden ascendente..."):
-            codigo_lisp, cantidad = procesar_excels_a_lisp(archivos_subidos)
+        with st.spinner("Procesando coordenadas y preparando una unica descarga para AutoCAD y ArcGIS..."):
+            descarga_unica, cantidad, errores = procesar_excels_a_lisp(archivos_subidos)
 
-            if cantidad > 0:
+            if cantidad > 0 and descarga_unica is not None:
                 st.success(
-                    f"✅ ¡Perfecto! Se procesaron {cantidad} predios sin errores."
+                    f"✅ Se procesaron {cantidad} predios. La descarga unica incluye el LSP para AutoCAD y el SHP para ArcGIS."
                 )
 
                 st.download_button(
-                    label="⬇️ Descargar archivo DIBUJAR_PREDIOS.lsp",
-                    data=codigo_lisp,
-                    file_name="DIBUJAR_PREDIOS.lsp",
-                    mime="text/plain"
+                    label="⬇️ Descargar archivo unico para AutoCAD y ArcGIS (.ZIP)",
+                    data=descarga_unica,
+                    file_name="PREDIOS_CAD_ARCGIS.zip",
+                    mime="application/zip"
                 )
+                st.caption(
+                    "El ZIP contiene el LSP y el SHP. La tabla del SHP incluye unicamente el campo CODIGO "
+                    "con el nombre exacto del Excel de cada poligono. Extrae el ZIP y agrega "
+                    "PREDIOS_CON_CODIGO.shp a ArcGIS."
+                )
+            elif cantidad > 0:
+                if shapefile is None:
+                    st.error(
+                        "No se pudo generar la descarga unica porque falta pyshp. Instala pyshp "
+                        "en el entorno de la aplicacion: pip install pyshp."
+                    )
+                else:
+                    st.error("No se pudo preparar el archivo unico. Revisa las observaciones del proceso.")
             else:
                 st.error(
-                    "No se pudo extraer coordenadas válidas de los archivos."
+                    "No se pudo extraer ninguna geometria valida de los archivos."
                 )
+
+            if errores:
+                with st.expander(f"Ver observaciones del proceso ({len(errores)})"):
+                    for error in errores:
+                        st.write(f"- {error}")
 
 # --- PIE DE PÁGINA ---
 st.markdown("---")
